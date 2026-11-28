@@ -71,6 +71,7 @@ class JvmEngine(Engine):
         index = _predicate_index(problem)
         selected = {name: problem_name(problem, name, index) for name in select}
         require_supported(problem, [*problem.rule_errors, *selected.values()])
+        require_determined(problem, [*problem.rule_errors, *selected.values()])
         # Each predicate is evaluated once: what is checked for uncertainty is what is matched.
         facts = list(predicate_facts(schema, graph, predicates))
         refuse_uncertainty(graph, facts)
@@ -97,8 +98,24 @@ def require_supported(problem: CompiledProblem, predicates: Sequence[str] = ()) 
         raise UnsupportedRuleError("The JVM engine can't match these:\n  " + "\n  ".join(reasons))
 
 
+def require_determined(problem: CompiledProblem, predicates: Sequence[str]) -> None:
+    """Raise :class:`UnsupportedRuleError` if any of ``predicates`` reads a predicate the rules
+    declare without facts (:attr:`~.compile.CompiledProblem.uncertain`): unknown of every node on a
+    partial model, it holds of nothing in the plain one."""
+    reasons = [
+        f"{name}: reads {problem.uncertain[name]}, declared without facts, which only may hold"
+        for name in predicates
+        if name in problem.uncertain
+    ]
+    if reasons:
+        raise UnsupportedRuleError(
+            "The JVM engine matches complete graphs, not these:\n  " + "\n  ".join(reasons)
+        )
+
+
 def _predicate_index(problem: CompiledProblem) -> PredicateIndex[str]:
-    return PredicateIndex({key: key for key in (*problem.queries, *problem.unsupported)})
+    names = (*problem.queries, *problem.unsupported, *problem.uncertain)
+    return PredicateIndex({key: key for key in names})
 
 
 def problem_name(

@@ -72,6 +72,7 @@ def _problem(errors: list[ErrorQuery], symbols: dict[str, Any]) -> CompiledProbl
         attributes={},
         queries={},
         unsupported={},
+        uncertain={},
         errors=errors,
         store=None,
         _symbols=symbols,
