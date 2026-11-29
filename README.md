@@ -8,7 +8,7 @@
 
 Unofficial Python library for [Refinery](https://refinery.tools), the graph solver for partial models. pyfinery covers two use cases:
 
-- **Validate and query Pydantic models with Refinery.** Load your data (JSON, YAML, an API response, a parse tree) into Pydantic objects, as you already do. pyfinery derives a Refinery metamodel from the classes and checks the objects against it, along with any rules you write in Refinery's logic language. By default it runs Refinery's own compiler and incremental matcher **inside the Python process**, with no server, and can keep a graph live to re-validate it as it changes. A Refinery server is used to reason about uncertain data: pattern matches with their value in Refinery's logic, **true**, or **unknown** if they only may hold.
+- **Validate and query Pydantic models with Refinery.** Load your data (JSON, YAML, an API response, a parse tree) into Pydantic objects, as you already do. pyfinery derives a Refinery metamodel from the classes and checks the objects against it, along with any rules you write in Refinery's logic language. By default it runs Refinery's own compiler and incremental matcher **inside the Python process**, with no server, and can keep a graph live to re-validate it as it changes. Queries reason about uncertain data in the process too, on Refinery's own partial-model semantics: pattern matches with their value in Refinery's logic, **true**, or **unknown** if they only may hold.
 - **Call Refinery from Python.** This is a typed client for Refinery's HTTP API, ported from the official JavaScript client [`@tools.refinery/client`](https://github.com/graphs4value/refinery/tree/main/subprojects/client-js). It generates models, computes partial-model semantics, and runs a local server in Docker.
 
 ## Installation
@@ -24,9 +24,9 @@ pyfinery needs Python 3.12+. The `jvm` extra runs Refinery in the Python process
 export PYFINERY_JAVA_HOME=/path/to/jdk-25
 ```
 
-### A Refinery server, for uncertain data and generation
+### A Refinery server, for generation
 
-Querying with **unknown** values, generating models and calling Refinery's API need a Refinery server. Either let `RefineryServer` start one in Docker for you, or run one yourself:
+Generating models and calling Refinery's API need a Refinery server. Either let `RefineryServer` start one in Docker for you, or run one yourself:
 
 ```sh
 docker run --rm -p 8888:8888 ghcr.io/zacharyvmm/refinery
@@ -128,7 +128,8 @@ with Session(metamodel, [deployment], predicates=[floating_tag]) as session:
 
 - **Attribute values:** rules compare them and compute with them (`File::size(a) + 1 == File::size(b)`, `File::hidden(f)`, `File::label(f) != "x"`), for `int`, `real`, `boolean` and `string` attributes. An attribute that is `None` has no value: no check over it holds, and neither does the negation of one (`!(File::label(f) == "x")` doesn't match a file without a label), as on a server.
 - **Aggregation:** `count`, `sum`, `min` and `max`. Over no match, a `count` and a `sum` are 0, a `min` is positive infinity and a `max` negative infinity, as on a server; an aggregate over an attribute with no value has no value either. Reading an attribute of an object of another class, such as `File::size(d)` for a directory `d` in `sum { Dir::contents(d, f) -> File::size(f) }`, is a contradiction, `error`, as on a server: every check over it holds and is reported. Guard such reads with the class, e.g. through a helper `pred fileIn(Dir d, File f) <-> Dir::contents(d, f).` and `sum { fileIn(d, f) -> File::size(f) }`. Multiplicities of any size are checked.
-- **Not supported:** the aggregators about partial models (`meet`, `join`, `reify`) raise `pyfinery.jvm.UnsupportedRuleError` when an `error` predicate, or a predicate a query selects, uses them. `query()` matches complete graphs only: an object that only may exist, or a fact that only may hold, raises the same error. The JVM engine's model holds only the graph and `Predicate` facts, so its rules may define predicates (`pred`, `error`, `shadow`) and nothing else: an assertion (`flag().`), a node, class or enum declaration, or a propagation rule raises the same error. Give such facts as `Predicate` objects. A predicate declared without a body and given no facts (`pred pending(Dir d).`) is unknown of every object on a server: `validate()` takes it as holding of nothing, and `query()` raises the same error when a selected or `error` predicate reads it.
+- **Not supported by `validate()`:** the aggregators about partial models (`meet`, `join`, `reify`) raise `pyfinery.jvm.UnsupportedRuleError` when an `error` predicate uses them. The JVM engine's model holds only the graph and `Predicate` facts, so the rules of `validate()` and of a `Session` may define predicates (`pred`, `error`, `shadow`) and nothing else: an assertion (`flag().`), a node, class or enum declaration, or a propagation rule raises the same error. Give such facts as `Predicate` objects. A predicate declared without a body and given no facts (`pred pending(Dir d).`) is unknown of every object on a server: `validate()` takes it as holding of nothing.
+- **Uncertain data, and what the plain model can't match, in `query()`:** an object that only may exist, a fact that only may hold, a predicate declared without facts that a selected or `error` predicate reads, or any of the rules above: `query()` answers these with Refinery's own partial-model semantics in the process (`pyfinery.jvm.semantics`), and gets the matches and errors a server's does. It parses the problem and builds its partial model for each query, as a server does: a few hundred milliseconds for a problem of a few hundred lines, where the plain model takes tens.
 - **Contradictory graphs:** on a containment cycle, a server also reports rule tuples the contradiction makes `error`; the JVM engine reports the cycle, and evaluates rules on the facts as given. And where `query()` meets a contradiction, such as an attribute read on an object of another class, a server reports the tuple as a contradiction in `result.errors`, while the JVM engine reports it as a match.
 - **Cost:** compiling a metamodel and its rules takes about a second the first time in a process (compiled problems are cached), a model of 4,000 objects about 35 MB of heap. A session's check reads the objects again in Python, about 15 ms per 1,000 objects; the matching itself takes well under a millisecond per change.
 
@@ -157,7 +158,7 @@ result = metamodel.query([deployment], JvmEngine(), [
 # true: reachesUnencrypted(worker, db)
 ```
 
-When parts of your data are uncertain, Refinery's four-valued logic keeps track of it, and each match is either **true** (it certainly holds) or **unknown** (it only may hold). That needs a Refinery server (`refinery`, a client as in [Validating with a Refinery server](#validating-with-a-refinery-server)); the JVM engine refuses uncertain data with `UnsupportedRuleError`:
+When parts of your data are uncertain, Refinery's four-valued logic keeps track of it, and each match is either **true** (it certainly holds) or **unknown** (it only may hold). The JVM engine answers such a query with Refinery's own partial-model semantics, in the process, and gets the matches a Refinery server does, more slowly than on complete data (see [What the JVM engine matches](#what-the-jvm-engine-matches)). A client works too (`refinery`, as in [Validating with a Refinery server](#validating-with-a-refinery-server)):
 
 ```python
 guessed = Metamodel(
@@ -173,7 +174,7 @@ guessed = Metamodel(
     },
     unions={"Component": [Service, Database]},
 )
-result = guessed.query([deployment], refinery, [
+result = guessed.query([deployment], JvmEngine(), [
     "pred reachesUnencrypted(Service s, Database d) <-> "
     "Service::depends_on+(s, d), !Database::encrypted(d).",
 ])

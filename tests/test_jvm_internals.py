@@ -37,9 +37,9 @@ def no_jvm(monkeypatch):
 def test_java_classes_are_listed_once_with_their_java_names():
     entries = dataclasses.fields(JavaClasses)
     paths = [entry.metadata["java"] for entry in entries]
-    assert len(entries) == 50
+    assert len(entries) == 55
     assert len(set(paths)) == len(paths)
-    assert all(path.startswith(("tools.refinery.", "java.")) for path in paths)
+    assert all(path.startswith(("tools.refinery.", "java.", "com.google.gson.")) for path in paths)
 
 
 def test_java_resolves_every_class(no_jvm):

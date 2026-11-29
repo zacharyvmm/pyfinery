@@ -13,6 +13,12 @@ plain, two-valued model of the graph with Refinery's incremental (Rete)
 matcher: no server, no partial-model reasoning, no concretization. The
 violations are those a server's ``concretize`` reports for a complete model.
 To validate a graph as it changes, use a :class:`~pyfinery.jvm.Session`.
+
+A query the plain model can't answer (an object that may not exist, a fact
+that only may hold, a predicate declared without facts, or rules it can't
+match) is answered by Refinery's own partial-model semantics, in this process
+too (:mod:`.semantics`): the matches a server's ``semantics`` returns, more
+slowly than the plain model.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from .._schema import Schema
 from .compile import CompiledProblem, compiled
 from .errors import UnsupportedRuleError
 from .model import PlainModel, PredicateFact
+from .semantics import query_semantics
 
 __all__ = ["JvmEngine"]
 
@@ -35,10 +42,10 @@ __all__ = ["JvmEngine"]
 class JvmEngine(Engine):
     """Validates and queries with Refinery's matcher in this process (see the module).
 
-    :meth:`query_graph` matches complete graphs only: an object that may not
-    exist, or a fact that only may hold, raises
-    :class:`~pyfinery.jvm.UnsupportedRuleError`; use a Refinery client to
-    reason about what may hold.
+    :meth:`query_graph` matches complete graphs on the plain model, and
+    reasons about what only may hold with Refinery's partial-model semantics;
+    :meth:`validate_graph` raises :class:`~pyfinery.jvm.UnsupportedRuleError`
+    for rules the plain model can't match.
     """
 
     def validate_graph(
@@ -67,14 +74,18 @@ class JvmEngine(Engine):
         select: Sequence[str],
     ) -> QueryResult:
         problem = compiled(schema, rules, predicates)
-        require_supported(problem)  # before the names: a refused assertion declares a relation
-        index = _predicate_index(problem)
-        selected = {name: problem_name(problem, name, index) for name in select}
-        require_supported(problem, [*problem.rule_errors, *selected.values()])
-        require_determined(problem, [*problem.rule_errors, *selected.values()])
-        # Each predicate is evaluated once: what is checked for uncertainty is what is matched.
-        facts = list(predicate_facts(schema, graph, predicates))
-        refuse_uncertainty(graph, facts)
+        try:
+            require_supported(problem)  # before the names: a refused assertion declares a relation
+            index = _predicate_index(problem)
+            selected = {name: problem_name(problem, name, index) for name in select}
+            require_supported(problem, [*problem.rule_errors, *selected.values()])
+            require_determined(problem, [*problem.rule_errors, *selected.values()])
+            # Each predicate is evaluated once: what is checked for uncertainty is what is matched.
+            facts = list(predicate_facts(schema, graph, predicates))
+            refuse_uncertainty(graph, facts)
+        except UnsupportedRuleError:
+            # What only may hold, or rules the plain model can't match: Refinery's partial model.
+            return query_semantics(schema, graph, rules, predicates, select)
         model = PlainModel(problem)
         try:
             model.sync(graph, facts)

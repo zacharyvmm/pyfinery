@@ -20,6 +20,16 @@ class JavaClasses:
     InvalidProblemException: Any = field(
         metadata={"java": "tools.refinery.generator.InvalidProblemException"}
     )
+    ModelSemanticsFactory: Any = field(
+        metadata={"java": "tools.refinery.generator.ModelSemanticsFactory"}
+    )
+    PartialModel2Json: Any = field(
+        metadata={"java": "tools.refinery.generator.json.PartialModel2Json"}
+    )
+    PartialModelJson: Any = field(
+        metadata={"java": "tools.refinery.generator.json.PartialModelJson"}
+    )
+    GsonBuilder: Any = field(metadata={"java": "com.google.gson.GsonBuilder"})
     ModelInitializer: Any = field(
         metadata={"java": "tools.refinery.language.semantics.ModelInitializer"}
     )
@@ -130,6 +140,7 @@ class JavaClasses:
     )
     Tuple: Any = field(metadata={"java": "tools.refinery.store.tuple.Tuple"})
     ArrayList: Any = field(metadata={"java": "java.util.ArrayList"})
+    StandardCharsets: Any = field(metadata={"java": "java.nio.charset.StandardCharsets"})
 
 
 @cache
