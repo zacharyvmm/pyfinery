@@ -110,7 +110,13 @@ def test_manifest_pins_every_jar():
     assert set(manifest.features) == {"validation", "generation"}
     for jars in manifest.features.values():
         for jar in jars:
-            assert jar.url.startswith("https://repo1.maven.org/maven2/")
+            # Refinery's own jars are assets of a release of the zacharyvmm/refinery fork.
+            if jar.file.startswith("refinery-"):
+                assert jar.url.startswith(
+                    "https://github.com/zacharyvmm/refinery/releases/download/"
+                )
+            else:
+                assert jar.url.startswith("https://repo1.maven.org/maven2/")
             assert jar.url.endswith("/" + jar.file)
             assert len(jar.sha256) == 64
             assert jar.size > 0
@@ -119,7 +125,7 @@ def test_manifest_pins_every_jar():
 def test_validation_needs_no_native_code():
     validation = _jars.manifest().features["validation"]
     assert not [jar for jar in validation if "ortools" in jar.file or jar.platform]
-    assert any(jar.file.startswith("refinery-generator-") for jar in validation)
+    assert any(jar.file.startswith("refinery-generator-core-") for jar in validation)
 
 
 def test_generation_adds_ortools_for_each_platform():

@@ -112,7 +112,7 @@ def test_generates_with_ortools_loaded_from_the_cache():
     )  # the first run may fetch, unpack, and have the system scan the new native libraries
     out = run(script)
     assert out["features"] == ["validation", "generation"]
-    assert out["result"] == "SUCCESS"
+    assert out["result"] == "REQUEST_FULFILLED"  # SUCCESS before Refinery 0.3.1
     assert out["people"] == 3
     # Loaded from the unpacked cache, not unpacked again by OR-tools' own loader (about 14 s on
     # macOS each start).
