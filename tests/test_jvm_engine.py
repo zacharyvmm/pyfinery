@@ -281,14 +281,15 @@ def test_queries():
         out["missing"] = raises(ValueError, lambda: mm.query(
             objects, engine, ["pred one(Dir d) <-> Dir(d)."], select=["nothere"]))
 
-        out["unknown_fact"] = raises(UnsupportedRuleError, lambda: mm.query(
+        # What the plain model can't hold, Refinery's partial model answers, as a server does.
+        out["unknown_fact"] = matches(mm.query(
             objects, engine, ["pred tagged(Dir d) <-> marked(d)."],
             predicates=[Predicate("marked", (Dir,), tuples=[((w,), "unknown")])]))
         maybe = Metamodel(Filesystem, rules=RULES,
                           options={File: ClassOptions(exists=lambda f: "unknown")})
-        out["may_exist"] = raises(UnsupportedRuleError, lambda: maybe.query(
-            objects, engine, ["pred one(Dir d) <-> Dir(d)."]))
-        out["unsupported"] = raises(UnsupportedRuleError, lambda: mm.query(
+        out["may_exist"] = matches(maybe.query(objects, engine, [
+            "pred one(Dir d) <-> Dir(d).", "pred big(Dir d) <-> contents(d, f), File(f)."]))
+        out["unsupported"] = matches(mm.query(
             objects, engine, ["pred odd(File f) <-> reify { File(f) } == true."],
             select=["odd"]))
         print(json.dumps(out))
@@ -311,14 +312,21 @@ def test_queries():
         ["tagged", ["w"], "true", ["d"]],
     ]
     assert "nothere" in out["missing"]
-    assert "marked(w) only may hold" in out["unknown_fact"]
-    assert "file_1 only may exist" in out["may_exist"]
-    assert "odd: uses" in out["unsupported"]
+    # Each checked against a Refinery server.
+    assert out["unknown_fact"] == [["tagged", ["w"], "unknown", ["d"]]]
+    assert out["may_exist"] == [
+        ["big", ["w"], "unknown", ["d"]],
+        ["one", ["leaf"], "true", ["d"]],
+        ["one", ["sub"], "true", ["d"]],
+        ["one", ["w"], "true", ["d"]],
+    ]
+    assert out["unsupported"] == [["odd", ["file_1"], "true", ["f"]]]
 
 
-def test_a_predicate_declared_without_facts_is_refused_by_queries():
+def test_a_predicate_declared_without_facts_is_unknown_to_queries():
     # On a partial model, such a predicate is unknown of every node, as are the matches that read
-    # it; the plain model holds it of nothing, which only validation, two-valued, may take.
+    # it; the plain model holds it of nothing, which only validation, two-valued, may take. So
+    # queries that read it are answered on the partial model. Each checked against a server.
     out = run(
         """
         from pyfinery import Predicate
@@ -328,39 +336,40 @@ def test_a_predicate_declared_without_facts_is_refused_by_queries():
         pending = "pred pending(Dir d)."
 
 
-        def refused(rules, **kwargs):
-            return raises(UnsupportedRuleError, lambda: mm.query(objects, engine, rules, **kwargs))
+        def found(rules, **kwargs):
+            result = mm.query(objects, engine, rules, **kwargs)
+            return sorted(str(m) for m in result.matches) + sorted(str(e) for e in result.errors)
 
 
         out = {}
-        out["reads"] = refused([pending, "pred waits(Dir d) <-> pending(d), contents(d, _)."],
-                               select=["waits"])
-        out["helper"] = refused([pending, "pred held(Dir d) <-> pending(d).",
-                                 "pred waits(Dir d) <-> held(d)."], select=["waits"])
-        out["negated"] = refused([pending, "pred idle(Dir d) <-> Dir(d), !pending(d)."],
-                                 select=["idle"])
-        out["counted"] = refused(
+        out["reads"] = found([pending, "pred waits(Dir d) <-> pending(d), contents(d, _)."],
+                             select=["waits"])
+        out["helper"] = found([pending, "pred held(Dir d) <-> pending(d).",
+                               "pred waits(Dir d) <-> held(d)."], select=["waits"])
+        out["negated"] = found([pending, "pred idle(Dir d) <-> Dir(d), !pending(d)."],
+                               select=["idle"])
+        out["counted"] = found(
             [pending, "pred busy(Dir d) <-> Dir(d), count { pending(_) } > 0."], select=["busy"])
-        out["itself"] = refused([pending], select=["pending"])
-        out["error"] = refused([pending, "error pred stuck(Dir d) <-> pending(d).",
-                                "pred any(Dir d) <-> Dir(d)."], select=["any"])
-        out["unread"] = sorted(str(m) for m in mm.query(
-            objects, engine, [pending, "pred any(Dir d) <-> contents(d, _)."],
-            select=["any"]).matches)
-        out["given"] = sorted(str(m) for m in mm.query(
-            objects, engine, ["pred waits(Dir d) <-> pending(d)."], select=["waits"],
-            predicates=[Predicate("pending", (Dir,), evaluate=lambda d: d.name == "w")]).matches)
+        out["itself"] = found([pending], select=["pending"])
+        out["error"] = found([pending, "error pred stuck(Dir d) <-> pending(d).",
+                              "pred any(Dir d) <-> Dir(d)."], select=["any"])
+        out["unread"] = found([pending, "pred any(Dir d) <-> contents(d, _)."], select=["any"])
+        out["given"] = found(["pred waits(Dir d) <-> pending(d)."], select=["waits"],
+            predicates=[Predicate("pending", (Dir,), evaluate=lambda d: d.name == "w")])
         out["validated"] = violations(
             objects, [pending, "error pred stuck(Dir d) <-> pending(d)."])
         print(json.dumps(out))
         """
     )
-    for case in ("reads", "helper", "negated", "counted"):
-        assert out[case] is not None and "reads pending, declared without facts" in out[case], case
-    assert out["itself"] is not None and "pending: reads pending" in out["itself"]
-    assert out["error"] is not None and "stuck: reads pending" in out["error"]
-    assert out["unread"] == ["true: any(w)"]
-    assert out["given"] == ["true: waits(w)"]
+    empty = "rule: emptyDir(sub)"  # the metamodel's own rule
+    assert out["reads"] == ["unknown: waits(w)", empty]
+    assert out["helper"] == ["unknown: waits(sub)", "unknown: waits(w)", empty]
+    assert out["negated"] == ["unknown: idle(sub)", "unknown: idle(w)", empty]
+    assert out["counted"] == ["unknown: busy(sub)", "unknown: busy(w)", empty]
+    assert out["itself"] == ["unknown: pending(sub)", "unknown: pending(w)", empty]
+    assert out["error"] == ["true: any(sub)", "true: any(w)", empty]  # stuck only may hold
+    assert out["unread"] == ["true: any(w)", empty]
+    assert out["given"] == ["true: waits(w)", empty]
     assert out["validated"] == ["rule: emptyDir(sub)"]  # the metamodel's own rule, not stuck
 
 
@@ -524,7 +533,7 @@ def test_containment_builtins_without_containment():
     assert out == []
 
 
-def test_what_a_plain_model_cant_hold_is_refused():
+def test_what_a_plain_model_cant_hold_is_refused_but_queried():
     # A server reports bad() here; the model holds the graph's facts, not the rules' assertions.
     out = run(
         """
@@ -536,7 +545,9 @@ def test_what_a_plain_model_cant_hold_is_refused():
         out["assertion"] = raises(UnsupportedRuleError, lambda: violations(objects, flag))
         out["default"] = raises(UnsupportedRuleError, lambda: violations(
             objects, ["pred flag().", "default !flag().", "error bad() <-> flag()."]))
-        out["query"] = raises(UnsupportedRuleError, lambda: mm.query(objects, engine, flag))
+        # A query is answered on Refinery's partial model, which holds the rules' assertions.
+        result = mm.query(objects, engine, flag)
+        out["query"] = [sorted(map(str, result.matches)), sorted(map(str, result.errors))]
         out["session"] = raises(UnsupportedRuleError, lambda: Session(mm, objects, flag))
         out["node"] = raises(UnsupportedRuleError, lambda: violations(
             objects, ["atom extra.", "error lonely(Dir d) <-> !contents(d, _)."]))
@@ -554,7 +565,8 @@ def test_what_a_plain_model_cant_hold_is_refused():
         print(json.dumps(out))
         """
     )
-    for case in ("assertion", "default", "query", "session"):
+    assert out["query"] == [["true: flag()"], ["rule: bad()", "rule: emptyDir(home)"]]  # a server's
+    for case in ("assertion", "default", "session"):
         assert "an assertion about flag in the rules" in out[case], case
     assert "nodes (extra) in the rules" in out["node"]
     assert "an enum Color in the rules" in out["enum"]
@@ -697,3 +709,21 @@ def test_quoted_feature_and_predicate_names_match():
         """
     )
     assert out == [["b", "i"]]
+
+
+def test_a_lone_surrogate_in_a_string_reaches_the_partial_model():
+    # Bytes Python decoded with surrogateescape (e.g. a file name) leave lone surrogates, which a
+    # Python str holds; Refinery's output writes them as "?", as a server's response does.
+    out = run(
+        """
+        from pyfinery import Predicate
+
+        odd = File(size=1, label="a\\udcffb")
+        w = Dir(name="w", contents=[odd])
+        result = mm.query([Filesystem(root=w)], engine, [
+            "pred labelled(File f) <-> marked(f), File::label(f) != \\"x\\"."],
+            predicates=[Predicate("marked", (File,), tuples=[((odd,), "unknown")])])
+        print(json.dumps(sorted(str(m) for m in result.matches)))
+        """
+    )
+    assert out == ["unknown: labelled(file_1)"]
