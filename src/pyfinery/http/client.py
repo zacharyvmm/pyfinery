@@ -13,10 +13,12 @@ https://github.com/graphs4value/refinery/tree/main/subprojects/client-js/src
 from __future__ import annotations
 
 import atexit
+import enum
 import inspect
 import os
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any, Self
 
 import httpx
@@ -55,8 +57,24 @@ DEFAULT_BASE_URL = "http://localhost:8888/api/v1"
 
 BASE_URL_ENV = "REFINERY_API_BASE"
 
+
+class _Unset(enum.Enum):
+    """An argument the caller didn't pass."""
+
+    VALUE = enum.auto()
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedClient:
+    """The client :meth:`Refinery.shared` made, and the options it was made with."""
+
+    client: Refinery
+    timeout: httpx.Timeout
+    server_options: dict[str, Any]
+
+
 _shared_lock = threading.Lock()
-_shared: Refinery | None = None
+_shared: _SharedClient | None = None
 
 _GENERATE = Endpoint("generate", GenerateResult, GenerateStatus.model_validate)
 _GENERATE_MANY = Endpoint("generateMany", GenerateManyResult, parse_generate_many_status)
@@ -204,6 +222,40 @@ class _SyncClient(_BaseClient):
         return last
 
 
+def _start_shared(
+    timeout: httpx.Timeout | float | None | _Unset, server_options: dict[str, Any]
+) -> _SharedClient:
+    chosen_timeout = DEFAULT_TIMEOUT if timeout is _Unset.VALUE else httpx.Timeout(timeout)
+    base_url = os.environ.get(BASE_URL_ENV)
+    if not base_url:
+        from .server import RefineryServer  # which imports this module
+
+        server = RefineryServer(**server_options).start()
+        atexit.register(server.stop)
+        base_url = server.base_url
+    client = Refinery(base_url, timeout=chosen_timeout)
+    return _SharedClient(client, chosen_timeout, server_options)
+
+
+def _check_shared_options(
+    shared: _SharedClient,
+    timeout: httpx.Timeout | float | None | _Unset,
+    server_options: dict[str, Any],
+) -> None:
+    timeout_differs = timeout is not _Unset.VALUE and httpx.Timeout(timeout) != shared.timeout
+    server_options_differ = bool(server_options) and server_options != shared.server_options
+    if not (timeout_differs or server_options_differ):
+        return
+    passed = dict(server_options)
+    if timeout is not _Unset.VALUE:
+        passed["timeout"] = timeout
+    made_with = {**shared.server_options, "timeout": shared.timeout}
+    raise ValueError(
+        f"Refinery.shared() already made its client with {made_with!r}, not {passed!r}; "
+        "pass those options or none, or make a Refinery of your own"
+    )
+
+
 class Refinery(_SyncClient):
     """Client for a Refinery server.
 
@@ -239,7 +291,7 @@ class Refinery(_SyncClient):
     def shared(
         cls,
         *,
-        timeout: httpx.Timeout | float | None = DEFAULT_TIMEOUT,
+        timeout: httpx.Timeout | float | None | _Unset = _Unset.VALUE,
         **server_options: Any,
     ) -> Refinery:
         """A client shared by the whole process, for code that just needs a server.
@@ -252,21 +304,17 @@ class Refinery(_SyncClient):
         and stopped when the process exits. Set ``REFINERY_API_BASE`` to have
         processes, such as parallel test workers, share one server.
 
-        Every call returns the same client, from any thread. The first call's
-        arguments win: later calls ignore theirs. Don't close the client.
+        Every call returns the same client, from any thread. Later calls may pass
+        no options or the first call's; other options raise :class:`ValueError`,
+        since the client already exists. Don't close the client.
         """
         global _shared
         with _shared_lock:
             if _shared is None:
-                base_url = os.environ.get(BASE_URL_ENV)
-                if not base_url:
-                    from .server import RefineryServer  # which imports this module
-
-                    server = RefineryServer(**server_options).start()
-                    atexit.register(server.stop)
-                    base_url = server.base_url
-                _shared = Refinery(base_url, timeout=timeout)
-            return _shared
+                _shared = _start_shared(timeout, server_options)
+            else:
+                _check_shared_options(_shared, timeout, server_options)
+            return _shared.client
 
     def stream_generate(
         self,
