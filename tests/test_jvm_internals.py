@@ -166,6 +166,63 @@ def test_checkpoint_preserves_model_snapshot_accessors():
     assert checkpoint.next_id == 6
 
 
+def test_checkpoint_maps_are_read_only_copies():
+    from pyfinery.jvm import Checkpoint
+
+    known = {"a": 5}
+    roots = {1: graph_models.Dir(name="root")}
+    snapshot = ModelSnapshot(version=3, facts=frozenset(), known=known, next_id=6, nodes_by_id={})
+    checkpoint = Checkpoint(model=snapshot, roots=roots, predicates=(), reported={})
+    known["b"] = 7
+    roots.clear()
+    assert checkpoint.known == {"a": 5}
+    assert list(checkpoint.roots) == [1]
+    for mapping in (checkpoint.known, snapshot.nodes_by_id, checkpoint.roots, checkpoint.reported):
+        with pytest.raises(TypeError):
+            mapping[0] = None  # type: ignore[index]
+
+
+class FakeSnapshots:
+    """A plain model's snapshots and restores, without a store."""
+
+    def __init__(self) -> None:
+        self.restored: list[ModelSnapshot] = []
+
+    def snapshot(self) -> ModelSnapshot:
+        return ModelSnapshot(version=1, facts=frozenset(), known={}, next_id=0, nodes_by_id={})
+
+    def restore(self, snapshot: ModelSnapshot) -> None:
+        self.restored.append(snapshot)
+
+
+def fake_session() -> Any:
+    from pyfinery.jvm import Session
+
+    session = object.__new__(Session)  # no JVM: only what checkpoints hold
+    session._model = FakeSnapshots()
+    session._roots = {}
+    session._predicates = ()
+    session._reported = {}
+    session._closed = False
+    return session
+
+
+def test_rollback_takes_only_the_sessions_own_checkpoints():
+    from pyfinery.jvm import Checkpoint
+
+    session, other = fake_session(), fake_session()
+    own = session.checkpoint()
+    session.rollback(own)
+    assert session._model.restored == [own.model]
+
+    foreign = other.checkpoint()
+    unowned = Checkpoint(model=own.model, roots={}, predicates=(), reported={})
+    for checkpoint in (foreign, unowned):
+        with pytest.raises(ValueError, match="not taken by this session"):
+            session.rollback(checkpoint)
+    assert session._model.restored == [own.model]
+
+
 class FakeModel:
     """A Refinery model's versions: each commit is a new one."""
 

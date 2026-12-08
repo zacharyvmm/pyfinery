@@ -13,8 +13,9 @@ no check is certain.
 from __future__ import annotations
 
 import math
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from .._instances import Graph, Node
@@ -67,9 +68,15 @@ class ModelSnapshot:
     version: Any
     """The version :meth:`PlainModel.snapshot` committed."""
     facts: frozenset[Key]
-    known: dict[Hashable, int]
+    known: Mapping[Hashable, int]
     next_id: int
-    nodes_by_id: dict[int, Node]
+    nodes_by_id: Mapping[int, Node]
+
+    def __post_init__(self) -> None:
+        # Copies nobody can change: the model goes on changing its own, and a snapshot may be
+        # restored more than once.
+        object.__setattr__(self, "known", MappingProxyType(dict(self.known)))
+        object.__setattr__(self, "nodes_by_id", MappingProxyType(dict(self.nodes_by_id)))
 
 
 class PlainModel:
@@ -226,9 +233,9 @@ class PlainModel:
         return ModelSnapshot(
             version=self.model.commit(),
             facts=frozenset(self.facts),
-            known=dict(self.known),
+            known=self.known,
             next_id=self.next_id,
-            nodes_by_id=dict(self._nodes_by_id),
+            nodes_by_id=self._nodes_by_id,
         )
 
     def restore(self, snapshot: ModelSnapshot) -> None:
