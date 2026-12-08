@@ -13,6 +13,7 @@ https://github.com/graphs4value/refinery/tree/main/subprojects/client-js/src
 from __future__ import annotations
 
 import atexit
+import copy
 import enum
 import inspect
 import os
@@ -222,10 +223,22 @@ class _SyncClient(_BaseClient):
         return last
 
 
+def _copy_timeout(timeout: httpx.Timeout | float | None) -> httpx.Timeout:
+    if isinstance(timeout, httpx.Timeout):
+        return httpx.Timeout(
+            connect=timeout.connect,
+            read=timeout.read,
+            write=timeout.write,
+            pool=timeout.pool,
+        )
+    return httpx.Timeout(timeout)
+
+
 def _start_shared(
     timeout: httpx.Timeout | float | None | _Unset, server_options: dict[str, Any]
 ) -> _SharedClient:
-    chosen_timeout = DEFAULT_TIMEOUT if timeout is _Unset.VALUE else httpx.Timeout(timeout)
+    chosen_timeout = _copy_timeout(DEFAULT_TIMEOUT if timeout is _Unset.VALUE else timeout)
+    saved_options = copy.deepcopy(server_options)
     base_url = os.environ.get(BASE_URL_ENV)
     if not base_url:
         from .server import RefineryServer  # which imports this module
@@ -234,7 +247,24 @@ def _start_shared(
         atexit.register(server.stop)
         base_url = server.base_url
     client = Refinery(base_url, timeout=chosen_timeout)
-    return _SharedClient(client, chosen_timeout, server_options)
+    return _SharedClient(client, chosen_timeout, saved_options)
+
+
+def _conflicting_option_names(
+    shared: _SharedClient,
+    timeout: httpx.Timeout | float | None | _Unset,
+    server_options: dict[str, Any],
+) -> list[str]:
+    conflicts: list[str] = []
+    if timeout is not _Unset.VALUE and _copy_timeout(timeout) != shared.timeout:
+        conflicts.append("timeout")
+    if server_options and server_options != shared.server_options:
+        all_keys = set(server_options) | set(shared.server_options)
+        for key in sorted(all_keys):
+            in_both = key in server_options and key in shared.server_options
+            if not in_both or server_options[key] != shared.server_options[key]:
+                conflicts.append(key)
+    return conflicts
 
 
 def _check_shared_options(
@@ -242,17 +272,14 @@ def _check_shared_options(
     timeout: httpx.Timeout | float | None | _Unset,
     server_options: dict[str, Any],
 ) -> None:
-    timeout_differs = timeout is not _Unset.VALUE and httpx.Timeout(timeout) != shared.timeout
-    server_options_differ = bool(server_options) and server_options != shared.server_options
-    if not (timeout_differs or server_options_differ):
+    conflicts = _conflicting_option_names(shared, timeout, server_options)
+    if not conflicts:
         return
-    passed = dict(server_options)
-    if timeout is not _Unset.VALUE:
-        passed["timeout"] = timeout
-    made_with = {**shared.server_options, "timeout": shared.timeout}
+    # Name only the differing keys: server options such as ``env`` may hold secrets.
+    names = ", ".join(conflicts)
     raise ValueError(
-        f"Refinery.shared() already made its client with {made_with!r}, not {passed!r}; "
-        "pass those options or none, or make a Refinery of your own"
+        f"Refinery.shared() already made its client with different options ({names}); "
+        "pass the same options or none, or make a Refinery of your own"
     )
 
 

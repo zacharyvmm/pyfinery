@@ -85,16 +85,48 @@ def test_a_default_timeout_is_the_first_calls_timeout(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "options",
-    [{"timeout": None}, {"image": "other"}, {"image": "example/refinery", "threads": 2}],
+    ("options", "expected_name"),
+    [
+        ({"timeout": None}, "timeout"),
+        ({"image": "other"}, "image"),
+        ({"image": "example/refinery", "threads": 2}, "threads"),
+    ],
 )
-def test_other_options_than_the_first_calls_raise(monkeypatch, options):
+def test_other_options_than_the_first_calls_raise(monkeypatch, options, expected_name):
     monkeypatch.delenv("REFINERY_API_BASE", raising=False)
     pf.Refinery.shared(image="example/refinery", timeout=5)
     with pytest.raises(ValueError, match="already made its client") as raised:
         pf.Refinery.shared(**options)
-    assert "'image': 'example/refinery'" in str(raised.value)
+    assert expected_name in str(raised.value)
+    assert "example/refinery" not in str(raised.value)
     assert len(FakeServer.made) == 1
+
+
+def test_conflict_error_does_not_leak_option_values(monkeypatch):
+    monkeypatch.delenv("REFINERY_API_BASE", raising=False)
+    marker = "placeholder-env-value-12345"
+    pf.Refinery.shared(env={"API_TOKEN": marker}, timeout=5)
+    with pytest.raises(ValueError, match="timeout") as raised:
+        pf.Refinery.shared(timeout=None)
+    assert marker not in str(raised.value)
+
+
+def test_mutating_caller_options_after_first_call_does_not_affect_checks(monkeypatch):
+    monkeypatch.delenv("REFINERY_API_BASE", raising=False)
+    env = {"KEY": "original"}
+    extra_args = ["--flag"]
+    timeout = httpx.Timeout(5.0)
+    refinery = pf.Refinery.shared(env=env, extra_args=extra_args, timeout=timeout)
+    env["KEY"] = "changed"
+    extra_args.append("--other")
+    timeout.read = 99.0
+    assert (
+        pf.Refinery.shared(env={"KEY": "original"}, extra_args=["--flag"], timeout=5.0) is refinery
+    )
+    with pytest.raises(ValueError, match="env"):
+        pf.Refinery.shared(env=env, extra_args=["--flag"])
+    with pytest.raises(ValueError, match="timeout"):
+        pf.Refinery.shared(timeout=timeout)
 
 
 def test_one_client_across_threads(monkeypatch):

@@ -5,7 +5,9 @@
 import subprocess
 import sys
 
-# pyfinery/__init__.py imports http itself, so the script makes a bare package to import from.
+# pyfinery/__init__.py imports http itself, so the script makes a bare package to verify that
+# pyfinery._results imports without loading pyfinery.http, and pyfinery.graph then loads cleanly
+# without hitting the old circular-import order constraint.
 SCRIPT = """
 import importlib.util
 import sys
@@ -23,7 +25,7 @@ import pyfinery.graph
 """
 
 
-def test_results_and_graph_import_without_http_first():
+def test_results_import_without_http_and_graph_imports_after():
     finished = subprocess.run(
         [sys.executable, "-c", SCRIPT], capture_output=True, text=True, check=False
     )

@@ -182,6 +182,24 @@ def test_checkpoint_maps_are_read_only_copies():
             mapping[0] = None  # type: ignore[index]
 
 
+def test_checkpoint_supports_deepcopy_and_asdict():
+    import copy
+    from dataclasses import asdict
+
+    session = fake_session()
+    session._roots = {1: graph_models.Dir(name="root")}
+    checkpoint = session.checkpoint()
+
+    copied = copy.deepcopy(checkpoint)
+    assert copied.known == checkpoint.known
+    assert copied.roots[1].name == "root"
+    session.rollback(copied)
+
+    dumped = asdict(checkpoint)
+    assert dumped["roots"][1].name == "root"
+    assert dumped["model"]["known"] == {}
+
+
 class FakeSnapshots:
     """A plain model's snapshots and restores, without a store."""
 
