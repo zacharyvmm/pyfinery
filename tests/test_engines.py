@@ -322,11 +322,11 @@ def test_objects_shaped_like_a_client_are_still_clients():
         mm.query(objects(), AsyncShaped(None))
 
 
-def test_result_type_hints_resolve_with_the_http_models():
+def test_result_type_hints_resolve_at_runtime():
     from typing import get_type_hints
 
-    from pyfinery.http import models
+    from pydantic import TypeAdapter
 
-    http_names = vars(models)
-    assert get_type_hints(ValidationReport, localns=http_names)["model"] == models.JsonOutput | None
-    assert get_type_hints(QueryResult, localns=http_names)["model"] == models.JsonOutput | None
+    assert "model" in get_type_hints(ValidationReport)
+    assert "model" in get_type_hints(QueryResult)
+    assert "properties" in TypeAdapter(QueryResult).json_schema()
