@@ -234,11 +234,29 @@ def _copy_timeout(timeout: httpx.Timeout | float | None) -> httpx.Timeout:
     return httpx.Timeout(timeout)
 
 
+def _snapshot_option(value: Any) -> Any:
+    """Detach mutable containers and normalize read-only mappings (such as ``MappingProxyType``)
+    so saved options can be compared reliably without breaking on non-deepcopyable mappings."""
+    if isinstance(value, Mapping):
+        return {key: _snapshot_option(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_option(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_option(item) for item in value)
+    if isinstance(value, set):
+        return {_snapshot_option(item) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(_snapshot_option(item) for item in value)
+    if isinstance(value, httpx.Timeout):
+        return _copy_timeout(value)
+    return copy.deepcopy(value)
+
+
 def _start_shared(
     timeout: httpx.Timeout | float | None | _Unset, server_options: dict[str, Any]
 ) -> _SharedClient:
     chosen_timeout = _copy_timeout(DEFAULT_TIMEOUT if timeout is _Unset.VALUE else timeout)
-    saved_options = copy.deepcopy(server_options)
+    saved_options = _snapshot_option(server_options)
     base_url = os.environ.get(BASE_URL_ENV)
     if not base_url:
         from .server import RefineryServer  # which imports this module
@@ -258,11 +276,12 @@ def _conflicting_option_names(
     conflicts: list[str] = []
     if timeout is not _Unset.VALUE and _copy_timeout(timeout) != shared.timeout:
         conflicts.append("timeout")
-    if server_options and server_options != shared.server_options:
-        all_keys = set(server_options) | set(shared.server_options)
+    normalized = _snapshot_option(server_options) if server_options else {}
+    if normalized and normalized != shared.server_options:
+        all_keys = set(normalized) | set(shared.server_options)
         for key in sorted(all_keys):
-            in_both = key in server_options and key in shared.server_options
-            if not in_both or server_options[key] != shared.server_options[key]:
+            in_both = key in normalized and key in shared.server_options
+            if not in_both or normalized[key] != shared.server_options[key]:
                 conflicts.append(key)
     return conflicts
 

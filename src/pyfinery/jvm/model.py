@@ -61,7 +61,11 @@ def to_java(data_type: AttributeType, value: Any) -> Any:
 
 
 class ReadOnlyMap[K, V](Mapping[K, V]):
-    """A read-only mapping that still supports ``copy.deepcopy`` and ``dataclasses.asdict``."""
+    """A read-only mapping that still supports ``copy.deepcopy`` and ``dataclasses.asdict``.
+
+    ``dataclasses.asdict`` keeps custom ``Mapping`` instances as ``ReadOnlyMap`` rather than
+    converting them to mutable dicts; call ``dict(mapping)`` when a plain ``dict`` is needed.
+    """
 
     __slots__ = ("_data",)
 

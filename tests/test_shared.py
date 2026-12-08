@@ -129,6 +129,20 @@ def test_mutating_caller_options_after_first_call_does_not_affect_checks(monkeyp
         pf.Refinery.shared(timeout=timeout)
 
 
+def test_read_only_mapping_server_options_are_accepted_and_compared(monkeypatch):
+    from types import MappingProxyType
+
+    monkeypatch.delenv("REFINERY_API_BASE", raising=False)
+    backing = {"KEY": "original"}
+    proxy = MappingProxyType(backing)
+    refinery = pf.Refinery.shared(env=proxy, timeout=5)
+    backing["KEY"] = "changed"
+    assert pf.Refinery.shared(env={"KEY": "original"}, timeout=5) is refinery
+    assert pf.Refinery.shared(env=MappingProxyType({"KEY": "original"}), timeout=5) is refinery
+    with pytest.raises(ValueError, match="env"):
+        pf.Refinery.shared(env=proxy)
+
+
 def test_one_client_across_threads(monkeypatch):
     monkeypatch.delenv("REFINERY_API_BASE", raising=False)
     clients = []
