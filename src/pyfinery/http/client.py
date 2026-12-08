@@ -13,10 +13,13 @@ https://github.com/graphs4value/refinery/tree/main/subprojects/client-js/src
 from __future__ import annotations
 
 import atexit
+import copy
+import enum
 import inspect
 import os
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any, Self
 
 import httpx
@@ -55,8 +58,24 @@ DEFAULT_BASE_URL = "http://localhost:8888/api/v1"
 
 BASE_URL_ENV = "REFINERY_API_BASE"
 
+
+class _Unset(enum.Enum):
+    """An argument the caller didn't pass."""
+
+    VALUE = enum.auto()
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedClient:
+    """The client :meth:`Refinery.shared` made, and the options it was made with."""
+
+    client: Refinery
+    timeout: httpx.Timeout
+    server_options: dict[str, Any]
+
+
 _shared_lock = threading.Lock()
-_shared: Refinery | None = None
+_shared: _SharedClient | None = None
 
 _GENERATE = Endpoint("generate", GenerateResult, GenerateStatus.model_validate)
 _GENERATE_MANY = Endpoint("generateMany", GenerateManyResult, parse_generate_many_status)
@@ -204,6 +223,85 @@ class _SyncClient(_BaseClient):
         return last
 
 
+def _copy_timeout(timeout: httpx.Timeout | float | None) -> httpx.Timeout:
+    if isinstance(timeout, httpx.Timeout):
+        return httpx.Timeout(
+            connect=timeout.connect,
+            read=timeout.read,
+            write=timeout.write,
+            pool=timeout.pool,
+        )
+    return httpx.Timeout(timeout)
+
+
+def _snapshot_option(value: Any) -> Any:
+    """Detach mutable containers and normalize read-only mappings (such as ``MappingProxyType``)
+    so saved options can be compared reliably without breaking on non-deepcopyable mappings."""
+    if isinstance(value, Mapping):
+        return {key: _snapshot_option(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_option(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_option(item) for item in value)
+    if isinstance(value, set):
+        return {_snapshot_option(item) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(_snapshot_option(item) for item in value)
+    if isinstance(value, httpx.Timeout):
+        return _copy_timeout(value)
+    return copy.deepcopy(value)
+
+
+def _start_shared(
+    timeout: httpx.Timeout | float | None | _Unset, server_options: dict[str, Any]
+) -> _SharedClient:
+    chosen_timeout = _copy_timeout(DEFAULT_TIMEOUT if timeout is _Unset.VALUE else timeout)
+    saved_options = _snapshot_option(server_options)
+    base_url = os.environ.get(BASE_URL_ENV)
+    if not base_url:
+        from .server import RefineryServer  # which imports this module
+
+        server = RefineryServer(**server_options).start()
+        atexit.register(server.stop)
+        base_url = server.base_url
+    client = Refinery(base_url, timeout=chosen_timeout)
+    return _SharedClient(client, chosen_timeout, saved_options)
+
+
+def _conflicting_option_names(
+    shared: _SharedClient,
+    timeout: httpx.Timeout | float | None | _Unset,
+    server_options: dict[str, Any],
+) -> list[str]:
+    conflicts: list[str] = []
+    if timeout is not _Unset.VALUE and _copy_timeout(timeout) != shared.timeout:
+        conflicts.append("timeout")
+    normalized = _snapshot_option(server_options) if server_options else {}
+    if normalized and normalized != shared.server_options:
+        all_keys = set(normalized) | set(shared.server_options)
+        for key in sorted(all_keys):
+            in_both = key in normalized and key in shared.server_options
+            if not in_both or normalized[key] != shared.server_options[key]:
+                conflicts.append(key)
+    return conflicts
+
+
+def _check_shared_options(
+    shared: _SharedClient,
+    timeout: httpx.Timeout | float | None | _Unset,
+    server_options: dict[str, Any],
+) -> None:
+    conflicts = _conflicting_option_names(shared, timeout, server_options)
+    if not conflicts:
+        return
+    # Name only the differing keys: server options such as ``env`` may hold secrets.
+    names = ", ".join(conflicts)
+    raise ValueError(
+        f"Refinery.shared() already made its client with different options ({names}); "
+        "pass the same options or none, or make a Refinery of your own"
+    )
+
+
 class Refinery(_SyncClient):
     """Client for a Refinery server.
 
@@ -239,7 +337,7 @@ class Refinery(_SyncClient):
     def shared(
         cls,
         *,
-        timeout: httpx.Timeout | float | None = DEFAULT_TIMEOUT,
+        timeout: httpx.Timeout | float | None | _Unset = _Unset.VALUE,
         **server_options: Any,
     ) -> Refinery:
         """A client shared by the whole process, for code that just needs a server.
@@ -252,21 +350,17 @@ class Refinery(_SyncClient):
         and stopped when the process exits. Set ``REFINERY_API_BASE`` to have
         processes, such as parallel test workers, share one server.
 
-        Every call returns the same client, from any thread. The first call's
-        arguments win: later calls ignore theirs. Don't close the client.
+        Every call returns the same client, from any thread. Later calls may pass
+        no options or the first call's; other options raise :class:`ValueError`,
+        since the client already exists. Don't close the client.
         """
         global _shared
         with _shared_lock:
             if _shared is None:
-                base_url = os.environ.get(BASE_URL_ENV)
-                if not base_url:
-                    from .server import RefineryServer  # which imports this module
-
-                    server = RefineryServer(**server_options).start()
-                    atexit.register(server.stop)
-                    base_url = server.base_url
-                _shared = Refinery(base_url, timeout=timeout)
-            return _shared
+                _shared = _start_shared(timeout, server_options)
+            else:
+                _check_shared_options(_shared, timeout, server_options)
+            return _shared.client
 
     def stream_generate(
         self,

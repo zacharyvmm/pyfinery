@@ -12,8 +12,9 @@ no check is certain.
 
 from __future__ import annotations
 
+import copy
 import math
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,6 +60,37 @@ def to_java(data_type: AttributeType, value: Any) -> Any:
             return j.StringValue.of(str(value))
 
 
+class ReadOnlyMap[K, V](Mapping[K, V]):
+    """A read-only mapping that still supports ``copy.deepcopy`` and ``dataclasses.asdict``.
+
+    ``dataclasses.asdict`` keeps custom ``Mapping`` instances as ``ReadOnlyMap`` rather than
+    converting them to mutable dicts; call ``dict(mapping)`` when a plain ``dict`` is needed.
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, items: Mapping[K, V]) -> None:
+        self._data: dict[K, V] = dict(items)
+
+    def __getitem__(self, key: K) -> V:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[K]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return repr(self._data)
+
+    def __copy__(self) -> ReadOnlyMap[K, V]:
+        return ReadOnlyMap(self._data)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ReadOnlyMap[K, V]:
+        return ReadOnlyMap(copy.deepcopy(self._data, memo))
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelSnapshot:
     """A state of a :class:`PlainModel` to :meth:`~PlainModel.restore`: the store's version, and
@@ -67,9 +99,15 @@ class ModelSnapshot:
     version: Any
     """The version :meth:`PlainModel.snapshot` committed."""
     facts: frozenset[Key]
-    known: dict[Hashable, int]
+    known: Mapping[Hashable, int]
     next_id: int
-    nodes_by_id: dict[int, Node]
+    nodes_by_id: Mapping[int, Node]
+
+    def __post_init__(self) -> None:
+        # Copies nobody can change: the model goes on changing its own, and a snapshot may be
+        # restored more than once.
+        object.__setattr__(self, "known", ReadOnlyMap(self.known))
+        object.__setattr__(self, "nodes_by_id", ReadOnlyMap(self.nodes_by_id))
 
 
 class PlainModel:
@@ -226,9 +264,9 @@ class PlainModel:
         return ModelSnapshot(
             version=self.model.commit(),
             facts=frozenset(self.facts),
-            known=dict(self.known),
+            known=self.known,
             next_id=self.next_id,
-            nodes_by_id=dict(self._nodes_by_id),
+            nodes_by_id=self._nodes_by_id,
         )
 
     def restore(self, snapshot: ModelSnapshot) -> None:

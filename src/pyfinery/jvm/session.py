@@ -22,7 +22,8 @@ remove objects) between calls, and the next call sees the change.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+import weakref
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -35,7 +36,7 @@ from .._render import predicate_facts
 from .._results import ValidationReport, Violation, reference_errors
 from .compile import compiled
 from .engine import require_supported
-from .model import Key, ModelSnapshot, PlainModel
+from .model import Key, ModelSnapshot, PlainModel, ReadOnlyMap
 
 if TYPE_CHECKING:
     from ..graph import Metamodel
@@ -56,14 +57,37 @@ class Changes:
         return bool(self.added or self.removed)
 
 
+class _SessionOwner:
+    """Weak reference to the :class:`Session` that took a checkpoint, safe under ``deepcopy``."""
+
+    __slots__ = ("_ref",)
+
+    def __init__(self, session: Session) -> None:
+        self._ref = weakref.ref(session)
+
+    def matches(self, session: Session) -> bool:
+        return self._ref() is session
+
+    def __deepcopy__(self, _memo: dict[int, Any]) -> _SessionOwner:
+        return self
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Checkpoint:
-    """A state of a :class:`Session` to :meth:`~Session.rollback` to."""
+    """A state of a :class:`Session` to :meth:`~Session.rollback` to: only the session that
+    took it can."""
 
     model: ModelSnapshot
-    roots: dict[int, BaseModel]
+    roots: Mapping[int, BaseModel]
     predicates: tuple[Predicate, ...]
-    reported: dict[ViolationKey, Violation]
+    reported: Mapping[ViolationKey, Violation]
+    owner: _SessionOwner | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Copies nobody can change: the session goes on changing its own, and a checkpoint may be
+        # rolled back to more than once.
+        object.__setattr__(self, "roots", ReadOnlyMap(self.roots))
+        object.__setattr__(self, "reported", ReadOnlyMap(self.reported))
 
     @property
     def version(self) -> Any:
@@ -74,7 +98,7 @@ class Checkpoint:
         return self.model.facts
 
     @property
-    def known(self) -> dict[Any, int]:
+    def known(self) -> Mapping[Any, int]:
         return self.model.known
 
     @property
@@ -182,14 +206,24 @@ class Session:
         self._check_open()
         return Checkpoint(
             model=self._model.snapshot(),
-            roots=dict(self._roots),
+            roots=self._roots,
             predicates=self._predicates,
-            reported=dict(self._reported),
+            reported=self._reported,
+            owner=_SessionOwner(self),
         )
 
     def rollback(self, checkpoint: Checkpoint) -> None:
-        """Go back to ``checkpoint``: the objects, predicates, model and reported violations."""
+        """Go back to ``checkpoint``: the objects, predicates, model and reported violations.
+
+        Raises :class:`ValueError` if another session took ``checkpoint``: its model version
+        means nothing to this session's model."""
         self._check_open()
+        taken_here = checkpoint.owner is not None and checkpoint.owner.matches(self)
+        if not taken_here:
+            raise ValueError(
+                "This checkpoint was not taken by this session; only the session that took it "
+                "can roll back to it"
+            )
         self._model.restore(checkpoint.model)
         self._roots = dict(checkpoint.roots)
         self._predicates = checkpoint.predicates

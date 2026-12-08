@@ -15,9 +15,9 @@ from pydantic import BaseModel
 
 from ._instances import Graph
 from ._options import LogicValue
+from ._output import JsonOutput
 from ._syntax import is_single_id, quote_id, unquote_id
 from .errors import RefineryError
-from .http.models import JsonOutput
 
 ViolationKind = Literal["rule", "multiplicity", "containment", "contradiction", "reference"]
 
