@@ -36,6 +36,12 @@ aggregators, which are about partial models) makes the predicates that use it,
 and those that call them, unsupported: they are listed in
 :attr:`CompiledProblem.unsupported` and not matched.
 
+A predicate the rules declare without a body (``pred pending(x).``), and that no
+:class:`~pyfinery.Predicate` gives facts for, holds of nothing in the plain model,
+where on a partial model it is unknown of every node. That is right for
+validation, which is two-valued, but not for a query: the predicates that read
+it, and it itself, are listed in :attr:`CompiledProblem.uncertain`.
+
 The model holds the graph's facts and those of :class:`~pyfinery.Predicate`
 objects only. So the rules may define predicates (``pred``, ``error``,
 ``shadow``) and nothing else: anything that would add facts or nodes, such as
@@ -109,6 +115,9 @@ class CompiledProblem:
     """Matchable predicates by name, as plain queries."""
     unsupported: dict[str, str]
     """Predicates the direct path can't match, and why."""
+    uncertain: dict[str, str]
+    """Predicates the rules declare without a body and no :class:`~pyfinery.Predicate` gives
+    facts for, and those that read one, and which one: unknown on a partial model, false here."""
     errors: list[ErrorQuery]
     """The predicates whose tuples are violations, in the order a server lists them."""
     store: Any
@@ -156,8 +165,9 @@ def compile_problem(
     constants = {name: int(trace.getNodeId(name)) for name in catalogue.literal_names()}
     relations = _collect_relations(trace, _query_compiler(injector, trace))
     builtins = _plain_builtins(trace, relations.views, structural)
-    compiler = _Compiler.start(catalogue, trace, relations, builtins)
-    queries, unsupported = compiler.rewrite_all()
+    declared = _declared_without_facts(trace, problem, predicates)
+    compiler = _Compiler.start(catalogue, trace, relations, builtins, declared)
+    queries, unsupported, uncertain = compiler.rewrite_all()
     errors = _error_queries(relations.rule_errors, structural.checks, relations.order)
     timings["compile"] = time.perf_counter() - clock
 
@@ -178,6 +188,7 @@ def compile_problem(
         attributes=compiler.attributes,
         queries=queries,
         unsupported=unsupported,
+        uncertain=uncertain,
         errors=errors,
         store=store,
         _symbols=_with_rendered_names(compiler.symbols, trace, written),
@@ -198,6 +209,25 @@ def _read(injector: Any, problem: Any) -> Any:
     initializer = injector.getInstance(java().ModelInitializer)
     initializer.readProblem(problem)
     return initializer.getProblemTrace()
+
+
+def _declared_without_facts(
+    trace: Any, problem: Any, predicates: Sequence[Predicate]
+) -> dict[Any, str]:
+    """The base predicates of ``problem`` (declared without a body) that none of
+    ``predicates`` gives facts for, by name."""
+    j = java()
+    given = {str(trace.getPartialRelation(quote_id(p.name)).name()) for p in predicates}
+    declared: dict[Any, str] = {}
+    for statement in problem.getStatements():
+        if isinstance(statement, j.PredicateDefinition) and j.ProblemUtil.isBasePredicate(
+            statement
+        ):
+            partial = trace.getPartialRelation(quote_id(str(statement.getName())))
+            name = str(partial.name())
+            if name not in given:
+                declared[partial] = name
+    return declared
 
 
 def _query_compiler(injector: Any, trace: Any) -> Any:
@@ -356,12 +386,23 @@ class _Compiler:
     attributes: dict[str, AttributeType] = field(default_factory=dict)
     rewritten: dict[Any, Any] = field(default_factory=dict)
     unsupported_dnfs: dict[Any, str] = field(default_factory=dict)
+    declared: dict[Any, str] = field(default_factory=dict)
+    """Base predicates declared without facts, by name: unknown on a partial model."""
+    uncertain_dnfs: dict[Any, str] = field(default_factory=dict)
+    """Rewritten predicates that read one of :attr:`declared`, and which."""
+    reading: str | None = None
+    """The predicate of :attr:`declared` the predicate being rewritten reads, if any."""
     quantified: int = 0
     """How many helper predicates rewriting has made: their names are numbered."""
 
     @classmethod
     def start(
-        cls, catalogue: Catalogue, trace: Any, relations: _Relations, builtins: _Builtins
+        cls,
+        catalogue: Catalogue,
+        trace: Any,
+        relations: _Relations,
+        builtins: _Builtins,
+        declared: dict[Any, str],
     ) -> _Compiler:
         return cls(
             catalogue=catalogue,
@@ -376,28 +417,37 @@ class _Compiler:
                 for name, feature in catalogue.features.items()
                 if isinstance(feature, AttributeFeature)
             },
+            declared=declared,
         )
 
-    def rewrite_all(self) -> tuple[dict[str, Any], dict[str, str]]:
+    def rewrite_all(self) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
         """Every compiled predicate on the plain symbols: the matchable ones as plain queries by
-        name, and why each of the others can't be matched."""
+        name, why each of the others can't be matched, and the predicates declared without facts
+        each predicate reads (itself, for one of them)."""
         queries: dict[str, Any] = {}
         unsupported: dict[str, str] = {}
+        uncertain = {name: name for name in self.declared.values()}
         for partial, query in self.compiled.items():
             name = self.names[partial]
+            self.reading = None
             rewritten = self.rewrite(query.getDnf())
             reason = self.unsupported_dnfs.get(rewritten)
             if reason is not None:
                 unsupported[name] = reason
             else:
                 queries[name] = rewritten.asRelation()
-        return queries, unsupported
+            read = self.uncertain_dnfs.get(rewritten)
+            if read is not None:
+                uncertain[name] = read
+        return queries, unsupported, uncertain
 
     def rewrite(self, dnf: Any) -> Any:
         j = java()
         known = self.rewritten.get(dnf)
         if known is not None:
+            self.reading = self.reading or self.uncertain_dnfs.get(known)
             return known
+        outer, self.reading = self.reading, None
         builder = j.Dnf.builderFrom(dnf)
         reason: str | None = None
         parameters = {p.getVariable() for p in dnf.getSymbolicParameters()}
@@ -415,6 +465,9 @@ class _Compiler:
         self.rewritten[dnf] = result
         if reason is not None:
             self.unsupported_dnfs[result] = reason
+        if self.reading is not None:
+            self.uncertain_dnfs[result] = self.reading
+        self.reading = outer or self.reading
         return result
 
     def quantify_negation(self, literal: Any, bound: set[Any]) -> Any:
@@ -476,6 +529,7 @@ class _Compiler:
         view = self.views.get(target)
         if view is None:
             return literal, f"{target.name()}, which has no plain counterpart"
+        self.reading = self.reading or self.declared.get(target)
         return literal.withTarget(view), None
 
     def rewrite_term(self, term: Any, reasons: list[str]) -> Any:
