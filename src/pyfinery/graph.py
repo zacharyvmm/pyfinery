@@ -263,12 +263,14 @@ class Metamodel:
         :class:`~pyfinery.InvalidProblemError` if the rules don't compile;
         constraint violations are returned in the report.
         """
-        found = sync_engine(refinery, self.source, self.rules, "validate")
-        predicates = list(predicates)
+        engine = sync_engine(refinery, self.source, self.rules, "validate")
+        predicate_list = list(predicates)
         graph = build_graph(self.schema, objects)
-        rules = [*self.rules, *rules]
+        all_rules = [*self.rules, *rules]
         return reject_awaitable(
-            found.validate_graph(self.schema, graph, rules, predicates), refinery, "validate"
+            engine.validate_graph(self.schema, graph, all_rules, predicate_list),
+            refinery,
+            "validate",
         )
 
     async def avalidate(
@@ -280,11 +282,11 @@ class Metamodel:
         predicates: Iterable[Predicate] = (),
     ) -> ValidationReport:
         """Asynchronous variant of :meth:`validate`."""
-        found = async_engine(refinery, self.source, self.rules, "avalidate")
-        predicates = list(predicates)
+        engine = async_engine(refinery, self.source, self.rules, "avalidate")
+        predicate_list = list(predicates)
         graph = build_graph(self.schema, objects)
-        rules = [*self.rules, *rules]
-        return await found.validate_graph(self.schema, graph, rules, predicates)
+        all_rules = [*self.rules, *rules]
+        return await engine.validate_graph(self.schema, graph, all_rules, predicate_list)
 
     def query(
         self,
@@ -298,21 +300,28 @@ class Metamodel:
         """Evaluate graph patterns over the graph reachable from ``objects``.
 
         ``rules`` are Refinery predicates, e.g.
-        ``"pred reaches(Service s, Database d) <-> Service::depends_on+(s, d)."``;
-        every ``pred`` they declare is reported unless ``select`` names the
-        ones to report. Unlike :meth:`validate`, the world is closed by
+        ``"pred reaches(Service s, Database d) <-> Service::depends_on+(s, d)."``,
+        evaluated together with those given to the :class:`Metamodel`.
+        By default, only predicates declared in this call's ``rules`` are
+        reported. Pass ``select`` to name the predicates to report, or
+        ``select=[]`` to report none.
+
+        Unlike :meth:`validate`, the world is closed by
         asserting that there is nothing else (no other objects, references,
         or subclass memberships) while keeping uncertainty: objects whose
         ``exists`` is ``"unknown"`` and :class:`Predicate` facts that are
         ``"unknown"`` make the matches that depend on them ``"unknown"``.
         """
-        found = sync_engine(refinery, self.source, self.rules, "query")
-        rules, predicates = list(rules), list(predicates)
+        engine = sync_engine(refinery, self.source, self.rules, "query")
+        call_rules = list(rules)
+        predicate_list = list(predicates)
         graph = build_graph(self.schema, objects, existence=True)
-        selected = list(select) if select is not None else declared_predicates(rules)
-        rules = [*self.rules, *rules]
+        selected = declared_predicates(call_rules) if select is None else list(select)
+        all_rules = [*self.rules, *call_rules]
         return reject_awaitable(
-            found.query_graph(self.schema, graph, rules, predicates, selected), refinery, "query"
+            engine.query_graph(self.schema, graph, all_rules, predicate_list, selected),
+            refinery,
+            "query",
         )
 
     async def aquery(
@@ -325,12 +334,13 @@ class Metamodel:
         select: Iterable[str] | None = None,
     ) -> QueryResult:
         """Asynchronous variant of :meth:`query`."""
-        found = async_engine(refinery, self.source, self.rules, "aquery")
-        rules, predicates = list(rules), list(predicates)
+        engine = async_engine(refinery, self.source, self.rules, "aquery")
+        call_rules = list(rules)
+        predicate_list = list(predicates)
         graph = build_graph(self.schema, objects, existence=True)
-        selected = list(select) if select is not None else declared_predicates(rules)
-        rules = [*self.rules, *rules]
-        return await found.query_graph(self.schema, graph, rules, predicates, selected)
+        selected = declared_predicates(call_rules) if select is None else list(select)
+        all_rules = [*self.rules, *call_rules]
+        return await engine.query_graph(self.schema, graph, all_rules, predicate_list, selected)
 
     def query_problem(
         self,
@@ -340,6 +350,8 @@ class Metamodel:
         predicates: Iterable[Predicate] = (),
     ) -> str:
         """The problem :meth:`query` would send, e.g. to debug it in the web editor."""
-        rules, predicates = list(rules), list(predicates)
+        # ``self.source`` already holds the metamodel's own rules.
+        call_rules = list(rules)
+        predicate_list = list(predicates)
         graph = build_graph(self.schema, objects, existence=True)
-        return render_query_problem(self.schema, self.source, graph, rules, predicates)
+        return render_query_problem(self.schema, self.source, graph, call_rules, predicate_list)

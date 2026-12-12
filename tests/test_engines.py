@@ -330,3 +330,65 @@ def test_result_type_hints_resolve_at_runtime():
     assert "model" in get_type_hints(ValidationReport)
     assert "model" in get_type_hints(QueryResult)
     assert "properties" in TypeAdapter(QueryResult).json_schema()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["query", "aquery"])
+def test_query_selects_only_call_predicates_by_default(asynchronous):
+    mm = metamodel()
+    engine = AsyncValidating() if asynchronous else Validating()
+    for selection in (None, [], iter(["emptyDir"])):
+        if asynchronous:
+            asyncio.run(mm.aquery(objects(), engine, iter(EXTRA), select=selection))
+        else:
+            mm.query(objects(), engine, iter(EXTRA), select=selection)
+    assert [call[3] for call in engine.calls] == [[*mm.rules, *EXTRA]] * 3
+    assert [call[5] for call in engine.calls] == [["named"], [], ["emptyDir"]]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        ("query", ["rules", "predicates", "objects", "select"]),
+        ("validate", ["predicates", "objects", "rules"]),
+    ],
+)
+def test_engine_inputs_are_consumed_in_order(method, expected, asynchronous):
+    order = []
+    engine = AsyncValidating() if asynchronous else Validating()
+    call = getattr(metamodel(), "a" + method if asynchronous else method)
+
+    def read(name, items):
+        order.append(name)
+        yield from items
+
+    def invoke(backend, roots):
+        options = {"select": read("select", [])} if method == "query" else {}
+        result = call(
+            read("objects", roots),
+            backend,
+            read("rules", EXTRA),
+            predicates=read("predicates", [NAMED]),
+            **options,
+        )
+        if asynchronous:
+            asyncio.run(result)
+
+    with pytest.raises(TypeError, match="engine"):
+        invoke(object(), objects())
+    assert order == []
+
+    # Failure in the object stream must leave later inputs unread.
+    def broken():
+        yield from objects()
+        raise RuntimeError("objects failed")
+
+    with pytest.raises(RuntimeError, match="objects failed"):
+        invoke(engine, broken())
+    assert order == expected[: expected.index("objects") + 1]
+    assert engine.calls == []
+
+    order.clear()
+    invoke(engine, objects())
+    assert order == expected
+    assert len(engine.calls) == 1
