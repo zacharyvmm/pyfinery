@@ -18,7 +18,7 @@ uv add 'pyfinery[jvm] @ git+https://github.com/zacharyvmm/pyfinery'
 # or: pip install 'pyfinery[jvm] @ git+https://github.com/zacharyvmm/pyfinery'
 ```
 
-pyfinery needs Python 3.12+. The `jvm` extra runs Refinery in the Python process and needs a **JDK 25 or later**: point `PYFINERY_JAVA_HOME` (or `JAVA_HOME`) at it, or call `pyfinery.jvm.configure(java_home=...)`. pyfinery doesn't search for one. The first use fetches Refinery's jars (about 31 MB) from Maven Central into a cache, checked against pinned hashes.
+pyfinery needs Python 3.12+. The `jvm` extra runs Refinery in the Python process and needs a **JDK 25 or later**: point `PYFINERY_JAVA_HOME` (or `JAVA_HOME`) at it, or call `pyfinery.jvm.configure(java_home=...)`. pyfinery doesn't search for one. The first use fetches Refinery's jars (about 31 MB) into a cache, checked against pinned hashes: Refinery's own from a release of the [zacharyvmm/refinery](https://github.com/zacharyvmm/refinery) fork, which the default server image is built from too, and the libraries they use from Maven Central.
 
 ```sh
 export PYFINERY_JAVA_HOME=/path/to/jdk-25

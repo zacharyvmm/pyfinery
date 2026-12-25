@@ -1,7 +1,7 @@
 """Refinery in this process: its Java library, driven through JPype.
 
 Install the ``jvm`` extra (``pyfinery[jvm]``) and a JDK 25 or later. The
-first use fetches Refinery's jars from Maven Central into a cache directory
+first use fetches Refinery's jars (of the zacharyvmm/refinery fork) into a cache directory
 and checks them against the hashes pyfinery pins; later uses start from the
 cache.
 

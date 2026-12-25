@@ -1,6 +1,6 @@
 """Finding the JDK the JVM runs on.
 
-Refinery 0.3.0 is compiled for Java 25 (class file version 69), and the
+Refinery (0.3 and later) is compiled for Java 25 (class file version 69), and the
 helpers in ``java/`` are compiled on first use with its ``javac``, so a JDK
 25 or later is needed, not only a runtime.
 """
