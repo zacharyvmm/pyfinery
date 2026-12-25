@@ -186,6 +186,25 @@ def test_builtins_predicates_and_names():
     assert out["cached"] and not out["recompiled"]
 
 
+def test_cached_helpers_keep_their_own_missing_facts():
+    result = run(
+        """
+        from pyfinery.jvm.compile import compiled
+
+        rules = [
+            "pred pending(Dir d).",
+            "pred held(Dir d) <-> pending(d).",
+            "pred first(Dir d) <-> held(d).",
+            "pred independent(Dir d) <-> Dir(d).",
+            "pred second(Dir d) <-> Dir(d), !held(d).",
+        ]
+        print(json.dumps(compiled(mm.schema, rules).uncertain))
+        """
+    )
+    assert result["first"] == result["second"] == "pending"
+    assert "independent" not in result
+
+
 def test_unsupported_rules():
     out = run(
         """
