@@ -186,6 +186,25 @@ def test_builtins_predicates_and_names():
     assert out["cached"] and not out["recompiled"]
 
 
+def test_cached_helpers_keep_their_own_missing_facts():
+    result = run(
+        """
+        from pyfinery.jvm.compile import compiled
+
+        rules = [
+            "pred pending(Dir d).",
+            "pred held(Dir d) <-> pending(d).",
+            "pred first(Dir d) <-> held(d).",
+            "pred independent(Dir d) <-> Dir(d).",
+            "pred second(Dir d) <-> Dir(d), !held(d).",
+        ]
+        print(json.dumps(compiled(mm.schema, rules).uncertain))
+        """
+    )
+    assert result["first"] == result["second"] == "pending"
+    assert "independent" not in result
+
+
 def test_unsupported_rules():
     out = run(
         """
@@ -314,6 +333,54 @@ def test_queries():
     assert "marked(w) only may hold" in out["unknown_fact"]
     assert "file_1 only may exist" in out["may_exist"]
     assert "odd: uses" in out["unsupported"]
+
+
+def test_a_predicate_declared_without_facts_is_refused_by_queries():
+    # On a partial model, such a predicate is unknown of every node, as are the matches that read
+    # it; the plain model holds it of nothing, which only validation, two-valued, may take.
+    out = run(
+        """
+        from pyfinery import Predicate
+
+        w = Dir(name="w", contents=[Dir(name="sub")])
+        objects = [Filesystem(root=w)]
+        pending = "pred pending(Dir d)."
+
+
+        def refused(rules, **kwargs):
+            return raises(UnsupportedRuleError, lambda: mm.query(objects, engine, rules, **kwargs))
+
+
+        out = {}
+        out["reads"] = refused([pending, "pred waits(Dir d) <-> pending(d), contents(d, _)."],
+                               select=["waits"])
+        out["helper"] = refused([pending, "pred held(Dir d) <-> pending(d).",
+                                 "pred waits(Dir d) <-> held(d)."], select=["waits"])
+        out["negated"] = refused([pending, "pred idle(Dir d) <-> Dir(d), !pending(d)."],
+                                 select=["idle"])
+        out["counted"] = refused(
+            [pending, "pred busy(Dir d) <-> Dir(d), count { pending(_) } > 0."], select=["busy"])
+        out["itself"] = refused([pending], select=["pending"])
+        out["error"] = refused([pending, "error pred stuck(Dir d) <-> pending(d).",
+                                "pred any(Dir d) <-> Dir(d)."], select=["any"])
+        out["unread"] = sorted(str(m) for m in mm.query(
+            objects, engine, [pending, "pred any(Dir d) <-> contents(d, _)."],
+            select=["any"]).matches)
+        out["given"] = sorted(str(m) for m in mm.query(
+            objects, engine, ["pred waits(Dir d) <-> pending(d)."], select=["waits"],
+            predicates=[Predicate("pending", (Dir,), evaluate=lambda d: d.name == "w")]).matches)
+        out["validated"] = violations(
+            objects, [pending, "error pred stuck(Dir d) <-> pending(d)."])
+        print(json.dumps(out))
+        """
+    )
+    for case in ("reads", "helper", "negated", "counted"):
+        assert out[case] is not None and "reads pending, declared without facts" in out[case], case
+    assert out["itself"] is not None and "pending: reads pending" in out["itself"]
+    assert out["error"] is not None and "stuck: reads pending" in out["error"]
+    assert out["unread"] == ["true: any(w)"]
+    assert out["given"] == ["true: waits(w)"]
+    assert out["validated"] == ["rule: emptyDir(sub)"]  # the metamodel's own rule, not stuck
 
 
 ATTRIBUTE_PRELUDE = """

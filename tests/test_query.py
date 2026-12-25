@@ -97,6 +97,7 @@ def test_quoted_predicate_resolution_never_collides_with_serialized_names():
             "'My Class'::'my field'": 9,
         },
         unsupported={},
+        uncertain={},
     )
     assert problem_name(both, declared[0]) == r"'\'a b\''"  # pyright: ignore[reportArgumentType]
     assert problem_name(both, r"'\u000a'") == r"'\n'"  # pyright: ignore[reportArgumentType]
@@ -114,7 +115,7 @@ def test_quoted_predicate_resolution_never_collides_with_serialized_names():
     )  # pyright: ignore[reportArgumentType]
     assert problem_name(both, declared_predicates([r"pred 'ready\n'(x)."])[0]) == r"'ready\n'"  # pyright: ignore[reportArgumentType]
 
-    only_first = SimpleNamespace(queries={"'a b'": 1}, unsupported={})
+    only_first = SimpleNamespace(queries={"'a b'": 1}, unsupported={}, uncertain={})
     with pytest.raises(ValueError, match="No predicate named"):
         problem_name(only_first, declared[0])  # pyright: ignore[reportArgumentType]
     # Explicit quoted selector still resolves "'a b'" -> 'a b' when no "'a b'" predicate exists.

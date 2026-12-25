@@ -36,6 +36,12 @@ aggregators, which are about partial models) makes the predicates that use it,
 and those that call them, unsupported: they are listed in
 :attr:`CompiledProblem.unsupported` and not matched.
 
+A predicate the rules declare without a body (``pred pending(x).``), and that no
+:class:`~pyfinery.Predicate` gives facts for, holds of nothing in the plain model,
+where on a partial model it is unknown of every node. That is right for
+validation, which is two-valued, but not for a query: the predicates that read
+it, and it itself, are listed in :attr:`CompiledProblem.uncertain`.
+
 The model holds the graph's facts and those of :class:`~pyfinery.Predicate`
 objects only. So the rules may define predicates (``pred``, ``error``,
 ``shadow``) and nothing else: anything that would add facts or nodes, such as
@@ -109,6 +115,9 @@ class CompiledProblem:
     """Matchable predicates by name, as plain queries."""
     unsupported: dict[str, str]
     """Predicates the direct path can't match, and why."""
+    uncertain: dict[str, str]
+    """Predicates the rules declare without a body and no :class:`~pyfinery.Predicate` gives
+    facts for, and those that read one, and which one: unknown on a partial model, false here."""
     errors: list[ErrorQuery]
     """The predicates whose tuples are violations, in the order a server lists them."""
     store: Any
@@ -156,13 +165,16 @@ def compile_problem(
     constants = {name: int(trace.getNodeId(name)) for name in catalogue.literal_names()}
     relations = _collect_relations(trace, _query_compiler(injector, trace))
     builtins = _plain_builtins(trace, relations.views, structural)
-    compiler = _Compiler.start(catalogue, trace, relations, builtins)
-    queries, unsupported = compiler.rewrite_all()
+    declared = _declared_without_facts(trace, problem, predicates)
+    compiler = _Compiler.start(catalogue, trace, relations, builtins, declared)
+    rewritten = compiler.rewrite_all()
     errors = _error_queries(relations.rule_errors, structural.checks, relations.order)
     timings["compile"] = time.perf_counter() - clock
 
     clock = time.perf_counter()
-    store = _store([*compiler.symbols.values(), *builtins.extra_symbols], queries.values())
+    store = _store(
+        [*compiler.symbols.values(), *builtins.extra_symbols], rewritten.queries.values()
+    )
     timings["store"] = time.perf_counter() - clock
 
     written = _written_relations(catalogue, predicates)
@@ -176,8 +188,9 @@ def compile_problem(
         refused=refused,
         parameters=relations.parameters,
         attributes=compiler.attributes,
-        queries=queries,
-        unsupported=unsupported,
+        queries=rewritten.queries,
+        unsupported=rewritten.unsupported,
+        uncertain=rewritten.uncertain,
         errors=errors,
         store=store,
         _symbols=_with_rendered_names(compiler.symbols, trace, written),
@@ -198,6 +211,28 @@ def _read(injector: Any, problem: Any) -> Any:
     initializer = injector.getInstance(java().ModelInitializer)
     initializer.readProblem(problem)
     return initializer.getProblemTrace()
+
+
+def _declared_without_facts(
+    trace: Any, problem: Any, predicates: Sequence[Predicate]
+) -> dict[Any, str]:
+    """The base predicates of ``problem`` (declared without a body) that none of
+    ``predicates`` gives facts for, by name."""
+    j = java()
+    supplied = {
+        str(trace.getPartialRelation(quote_id(predicate.name)).name()) for predicate in predicates
+    }
+    declared: dict[Any, str] = {}
+    for statement in problem.getStatements():
+        if not isinstance(statement, j.PredicateDefinition):
+            continue
+        if not j.ProblemUtil.isBasePredicate(statement):
+            continue
+        relation = trace.getPartialRelation(quote_id(str(statement.getName())))
+        name = str(relation.name())
+        if name not in supplied:
+            declared[relation] = name
+    return declared
 
 
 def _query_compiler(injector: Any, trace: Any) -> Any:
@@ -338,6 +373,32 @@ def _term_rewriter_class() -> Any:
     return TermRewriter
 
 
+@dataclass(frozen=True, slots=True)
+class _Queries:
+    queries: dict[str, Any]
+    unsupported: dict[str, str]
+    uncertain: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _Rewritten:
+    dnf: Any
+    unsupported: str | None
+    uncertain: str | None
+
+
+@dataclass(slots=True)
+class _Limitations:
+    """A nested query can be usable for validation but uncertain for a partial model."""
+
+    unsupported: str | None = None
+    uncertain: str | None = None
+
+    def include(self, nested: _Rewritten) -> None:
+        self.unsupported = self.unsupported or nested.unsupported
+        self.uncertain = self.uncertain or nested.uncertain
+
+
 @dataclass(slots=True)
 class _Compiler:
     """What rewriting compiled predicates onto plain symbols reads and remembers; it lives only
@@ -354,14 +415,19 @@ class _Compiler:
     attribute_names: dict[str, str]
     """Attributes as Refinery names them -> as pyfinery renders them."""
     attributes: dict[str, AttributeType] = field(default_factory=dict)
-    rewritten: dict[Any, Any] = field(default_factory=dict)
-    unsupported_dnfs: dict[Any, str] = field(default_factory=dict)
+    rewritten: dict[Any, _Rewritten] = field(default_factory=dict)
+    declared: dict[Any, str] = field(default_factory=dict)
     quantified: int = 0
     """How many helper predicates rewriting has made: their names are numbered."""
 
     @classmethod
     def start(
-        cls, catalogue: Catalogue, trace: Any, relations: _Relations, builtins: _Builtins
+        cls,
+        catalogue: Catalogue,
+        trace: Any,
+        relations: _Relations,
+        builtins: _Builtins,
+        declared: dict[Any, str],
     ) -> _Compiler:
         return cls(
             catalogue=catalogue,
@@ -376,30 +442,32 @@ class _Compiler:
                 for name, feature in catalogue.features.items()
                 if isinstance(feature, AttributeFeature)
             },
+            declared=declared,
         )
 
-    def rewrite_all(self) -> tuple[dict[str, Any], dict[str, str]]:
-        """Every compiled predicate on the plain symbols: the matchable ones as plain queries by
-        name, and why each of the others can't be matched."""
+    def rewrite_all(self) -> _Queries:
         queries: dict[str, Any] = {}
         unsupported: dict[str, str] = {}
+        uncertain = {name: name for name in self.declared.values()}
         for partial, query in self.compiled.items():
             name = self.names[partial]
-            rewritten = self.rewrite(query.getDnf())
-            reason = self.unsupported_dnfs.get(rewritten)
-            if reason is not None:
-                unsupported[name] = reason
+            result = self.rewrite(query.getDnf())
+            if result.unsupported is None:
+                queries[name] = result.dnf.asRelation()
             else:
-                queries[name] = rewritten.asRelation()
-        return queries, unsupported
+                unsupported[name] = result.unsupported
+            if result.uncertain is not None:
+                uncertain[name] = result.uncertain
+        return _Queries(queries=queries, unsupported=unsupported, uncertain=uncertain)
 
-    def rewrite(self, dnf: Any) -> Any:
-        j = java()
+    def rewrite(self, dnf: Any) -> _Rewritten:
         known = self.rewritten.get(dnf)
         if known is not None:
             return known
+
+        j = java()
+        limits = _Limitations()
         builder = j.Dnf.builderFrom(dnf)
-        reason: str | None = None
         parameters = {p.getVariable() for p in dnf.getSymbolicParameters()}
         for clause in dnf.getClauses():
             bound = set(parameters)
@@ -407,14 +475,13 @@ class _Compiler:
                 bound.update(literal.getOutputVariables())
             literals = j.ArrayList()
             for literal in clause.literals():
-                rewritten, why = self.rewrite_literal(literal)
-                reason = reason or why
+                rewritten = self.rewrite_literal(literal, limits)
                 literals.add(self.quantify_negation(rewritten, bound))
             builder.clause(literals)
-        result = builder.build()
+        result = _Rewritten(
+            dnf=builder.build(), unsupported=limits.unsupported, uncertain=limits.uncertain
+        )
         self.rewritten[dnf] = result
-        if reason is not None:
-            self.unsupported_dnfs[result] = reason
         return result
 
     def quantify_negation(self, literal: Any, bound: set[Any]) -> Any:
@@ -441,47 +508,51 @@ class _Compiler:
         )
         return j.CallLiteral(j.CallPolarity.NEGATIVE, inner, j.ArrayList(kept))
 
-    def rewrite_literal(self, literal: Any) -> tuple[Any, str | None]:
-        """The literal on plain symbols, and why it can't be matched, if it can't."""
+    def rewrite_literal(self, literal: Any, limits: _Limitations) -> Any:
         j = java()
         if isinstance(literal, j.PartialCheckLiteral):
-            reasons: list[str] = []
-            term = self.rewrite_term(literal.getTerm(), reasons)
-            check = j.CheckLiteral(j.TruthValueTerms.must(term))  # holds when certainly true
-            return check, reasons[0] if reasons else None
+            term = self.rewrite_term(literal.getTerm(), limits)
+            return j.CheckLiteral(j.TruthValueTerms.must(term))
+        if isinstance(literal, (j.ConstantLiteral, j.BooleanLiteral)):
+            return literal
         if not isinstance(literal, j.CallLiteral):
-            if isinstance(literal, (j.ConstantLiteral, j.BooleanLiteral)):
-                return literal, None
-            return literal, f"{literal.getClass().getSimpleName()} ({literal})"
+            limits.unsupported = (
+                limits.unsupported or f"{literal.getClass().getSimpleName()} ({literal})"
+            )
+            return literal
         target = literal.getTarget()
         if isinstance(target, j.ModalConstraint):
             target = target.constraint()  # on a complete model, every modality is the fact
             literal = literal.withTarget(target)
         if isinstance(target, j.Dnf):
             inner = self.rewrite(target)
-            return literal.withTarget(inner), self.unsupported_dnfs.get(inner)
+            limits.include(inner)
+            return literal.withTarget(inner.dnf)
         if not isinstance(target, j.PartialRelation):
-            return literal, f"a call of {target}"
+            limits.unsupported = limits.unsupported or f"a call of {target}"
+            return literal
         positive = literal.getPolarity() != j.CallPolarity.NEGATIVE
         if target.equals(j.ReasoningAdapter.EQUALS_SYMBOL):
             arguments = literal.getArguments()
-            return j.EquivalenceLiteral(positive, arguments.get(0), arguments.get(1)), None
+            return j.EquivalenceLiteral(positive, arguments.get(0), arguments.get(1))
         structural = self.plain_queries.get(target)
         if structural is not None:
             target = self.by_name[structural]
         query = self.compiled.get(target)
         if query is not None:
             inner = self.rewrite(query.getDnf())
-            return literal.withTarget(inner), self.unsupported_dnfs.get(inner)
+            limits.include(inner)
+            return literal.withTarget(inner.dnf)
         view = self.views.get(target)
         if view is None:
-            return literal, f"{target.name()}, which has no plain counterpart"
-        return literal.withTarget(view), None
+            limits.unsupported = (
+                limits.unsupported or f"{target.name()}, which has no plain counterpart"
+            )
+            return literal
+        limits.uncertain = limits.uncertain or self.declared.get(target)
+        return literal.withTarget(view)
 
-    def rewrite_term(self, term: Any, reasons: list[str]) -> Any:
-        """``term``, of a check, reading plain symbols; what it can't read is added to
-        ``reasons``. Only attribute reads and aggregations change: the comparisons and
-        arithmetic around them are Refinery's."""
+    def rewrite_term(self, term: Any, limits: _Limitations) -> Any:
         j = java()
         one = j.IntIntervalTerms.constant(j.IntInterval.ONE)
         if isinstance(term, j.PartialFunctionCallTerm):
@@ -491,20 +562,23 @@ class _Compiler:
             # an object of another class the attribute is a contradiction, error, as on a server.
             return view.leftJoin(function.abstractDomain().error(), term.getArguments())
         if isinstance(term, j.PartialCountTerm):  # the sum of a 1 for each match
-            return self.aggregate(term, j.IntIntervalTerms.INT_INTERVAL_SUM, one, reasons)
+            return self.aggregate(term, j.IntIntervalTerms.INT_INTERVAL_SUM, one, limits)
         if isinstance(term, j.PartialAggregationTerm):
             aggregator = term.getAggregator()
-            value = self.rewrite_term(term.getBody(), reasons)
+            value = self.rewrite_term(term.getBody(), limits)
             if isinstance(aggregator, j.WeightedAggregator):  # sum: each match counts once
                 value = aggregator.withWeight(one, value)
             elif not isinstance(aggregator, j.UnweightedAggregator):  # not min or max
-                reasons.append(f"an aggregator other than count, sum, min and max ({term})")
+                limits.unsupported = (
+                    limits.unsupported
+                    or f"an aggregator other than count, sum, min and max ({term})"
+                )
                 return term
-            return self.aggregate(term, aggregator.getInnerAggregator(), value, reasons)
+            return self.aggregate(term, aggregator.getInnerAggregator(), value, limits)
         if isinstance(term, j.PartialTerm):
-            reasons.append(f"{term.getClass().getSimpleName()} ({term})")
+            limits.unsupported = limits.unsupported or f"{term.getClass().getSimpleName()} ({term})"
             return term
-        rewriter = _term_rewriter_class()(lambda sub: self.rewrite_term(sub, reasons))
+        rewriter = _term_rewriter_class()(lambda sub: self.rewrite_term(sub, limits))
         return term.rewriteSubTerms(rewriter)
 
     def attribute_symbol(self, function: Any) -> Any:
@@ -520,15 +594,13 @@ class _Compiler:
             )
         return self.symbols[name]
 
-    def aggregate(self, call: Any, aggregator: Any, value: Any, reasons: list[str]) -> Any:
+    def aggregate(self, call: Any, aggregator: Any, value: Any, limits: _Limitations) -> Any:
         """``value`` aggregated over the matches of the condition of ``call`` (a count or an
         aggregation): of a predicate that gives ``value`` for each match."""
         j = java()
         arguments = list(call.getArguments())
         condition = j.CallLiteral(j.CallPolarity.POSITIVE, call.getTarget(), j.ArrayList(arguments))
-        matched, why = self.rewrite_literal(condition)
-        if why is not None:
-            reasons.append(why)
+        matched = self.rewrite_literal(condition, limits)
         self.quantified += 1
         result = j.Variable.of("value", value.getType())
         inner = (
